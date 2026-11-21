@@ -1,0 +1,94 @@
+# clipsend - copy stdin to the clipboard, including from inside an SSH session
+# (named clipsend because oh-my-zsh already defines clipcopy and clippaste,
+#  and its definitions shadow autoload files of the same name)
+#
+# When the session is remote the text is sent to the *local* terminal with the
+# OSC 52 escape sequence, so it lands on the clipboard of the machine you are
+# sitting at (Ghostty / herdr-app: clipboard-write = allow). Remote means any of
+# SSH_TTY, SSH_CONNECTION, SSH_CLIENT or CLIPSEND_OSC52=1 is set, or a herdr
+# process is an ancestor of the shell (herdr-core spawned it). Otherwise it
+# tries pbcopy (macOS), wl-copy (Wayland), xclip or xsel, and if that tool is
+# missing or fails (e.g. wl-copy: "This seat has no keyboard" in a shell spawned
+# by a multiplexer server) it falls back to OSC 52 on the controlling tty.
+# tmux needs set-clipboard on; the sequence is wrapped in a DCS passthrough
+# when $TMUX is set.
+#
+# Usage: cmd | clipsend
+#        clipsend < file
+#        clipsend -o   force OSC 52
+emulate -L zsh
+setopt pipe_fail
+
+local force_osc=0
+[[ "$1" == "-o" ]] && force_osc=1
+
+if [[ -t 0 ]]; then
+  print -u2 -- "clipsend: reading from the terminal; paste, then Ctrl-D"
+fi
+local data
+data="$(cat; print -n x)"      # keep trailing newlines intact
+data="${data%x}"
+[[ -n "$data" ]] || {
+  print -u2 -- "clipsend: nothing to copy"
+  return 1
+}
+
+_clipsend_osc52() {
+  local tty="${SSH_TTY:-/dev/tty}"
+  [[ -w "$tty" ]] || tty=/dev/tty
+  local b64
+  b64="$(print -rn -- "$data" | base64 | tr -d '\n')"
+  local seq=$'\e]52;c;'"$b64"$'\a'
+  if [[ -n "$TMUX" ]]; then
+    # DCS passthrough: tmux unwraps it and forwards to the outer terminal.
+    local esc=$'\e'
+    seq=$'\ePtmux;'"${seq//$esc/$esc$esc}"$'\e\\'
+  fi
+  print -rn -- "$seq" > "$tty"
+}
+
+# herdr-core spawns the shell itself (no SSH_* vars, inherits the host's
+# WAYLAND_DISPLAY/DISPLAY), so detect it by ancestry: the herdr client that
+# renders this pane applies OSC 52 to the clipboard of the machine you are at.
+_clipsend_under_herdr() {
+  local pid=${1:-$PPID} argv0
+  local -i depth
+  for depth in 1 2 3 4 5 6; do
+    (( pid > 1 )) || return 1
+    # args= not comm=: macOS truncates comm to 16 chars (a path prefix).
+    argv0="${$(ps -o args= -p "$pid" 2>/dev/null)%% *}"
+    [[ "${argv0:t}" == herdr* ]] && return 0
+    pid="$(ps -o ppid= -p "$pid" 2>/dev/null)"
+    pid="${pid// /}"
+    [[ -n "$pid" ]] || return 1
+  done
+  return 1
+}
+
+if (( force_osc )) || [[ -n "$SSH_TTY$SSH_CONNECTION$SSH_CLIENT$CLIPSEND_OSC52" ]] || _clipsend_under_herdr; then
+  _clipsend_osc52
+  return $?
+fi
+
+# Local clipboard tools; any failure falls through to OSC 52. wl-copy blocks
+# waiting for keyboard focus when the compositor lacks the data-control
+# protocol (shells spawned by a multiplexer server), so every tool runs under
+# a short timeout.
+local -a to
+(( ${+commands[timeout]} )) && to=(timeout 3)
+if [[ "$OSTYPE" == darwin* ]]; then
+  print -rn -- "$data" | pbcopy 2>/dev/null && return 0
+elif [[ -n "$WAYLAND_DISPLAY" ]] && (( ${+commands[wl-copy]} )); then
+  print -rn -- "$data" | $to wl-copy 2>/dev/null && return 0
+elif [[ -n "$DISPLAY" ]] && (( ${+commands[xclip]} )); then
+  print -rn -- "$data" | $to xclip -selection clipboard -i 2>/dev/null && return 0
+elif [[ -n "$DISPLAY" ]] && (( ${+commands[xsel]} )); then
+  print -rn -- "$data" | $to xsel --clipboard --input 2>/dev/null && return 0
+fi
+
+if [[ -w /dev/tty ]]; then
+  _clipsend_osc52
+else
+  print -u2 -- "clipsend: no clipboard tool worked and no tty for OSC 52"
+  return 1
+fi

@@ -1,0 +1,78 @@
+#!/usr/bin/env zsh
+# clipclean-watch - run clipclean automatically on every clipboard change (Linux).
+#
+# Linux counterpart of the Hammerspoon watcher on the Mac. Waits on X selection
+# events with clipnotify (no polling), reads the clipboard with xclip, pipes it
+# through the zsh `clipclean` function and writes the result back. Works on GNOME
+# Wayland too: Mutter mirrors the Wayland clipboard into Xwayland's selections
+# both ways, so DISPLAY=:0 sees copies made in native Wayland apps such as Ghostty.
+#
+# clipclean itself leaves any text without a prompt line ("❯ cmd") untouched
+# (exit 3), which is the only filter here: GNOME exposes no "frontmost app" to
+# unprivileged processes (Introspect.GetWindows is denied, Wayland-native windows
+# have no X window), so unlike the Mac there is no terminal-app gate.
+#
+# Run by the systemd user unit clipclean-watch.service; also fine by hand:
+#   clipclean-watch            (Ctrl-C to stop)
+#   CLIPCLEAN_WATCH_DEBUG=1 clipclean-watch
+# Logs: journalctl --user -u clipclean-watch -f
+emulate -L zsh
+setopt no_unset
+
+: ${XDG_RUNTIME_DIR:=/run/user/$UID}
+: ${DISPLAY:=:0}
+# Mutter picks a new random suffix each session; the systemd env may be stale.
+if [[ -z "${XAUTHORITY:-}" || ! -r "$XAUTHORITY" ]]; then
+  local -a auths=( "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.*(N) )
+  (( ${#auths} )) && export XAUTHORITY="${auths[1]}"
+fi
+export DISPLAY LANG="${LANG:-en_US.UTF-8}"
+[[ "$LANG" == *(#i)utf-8* ]] || export LANG=C.UTF-8   # clipclean's glyph class needs UTF-8
+
+local me="clipclean-watch"
+log() { print -u2 -r -- "$me: $*"; }
+dbg() { [[ -n "${CLIPCLEAN_WATCH_DEBUG:-}" ]] && log "$*"; return 0 }
+
+for c in clipnotify xclip; do
+  (( ${+commands[$c]} )) || { log "$c not found in PATH ($PATH)"; return 1 }
+done
+fpath=("$HOME/.config/zsh/functions" $fpath)
+autoload -Uz clipclean || { log "clipclean function not found"; return 1 }
+
+# Wait for the X display to answer (service may start before Xwayland does).
+local -i tries=0
+until timeout 3 xprop -root _NET_SUPPORTED >/dev/null 2>&1; do
+  (( ++tries > 30 )) && { log "no X display at $DISPLAY after 60s, giving up"; return 1 }
+  sleep 2
+done
+log "watching $DISPLAY (XAUTHORITY=${XAUTHORITY:-unset})"
+
+local last="" text cleaned
+local -i rc
+while :; do
+  # Block until the clipboard selection changes hands. clipnotify returns 1
+  # only on X errors (display gone), so bail out and let systemd restart us.
+  clipnotify -s clipboard || { log "clipnotify failed, exiting"; return 1 }
+  sleep 0.15   # a copy fires several ownership events; let the owner settle
+
+  text="$(timeout 3 xclip -selection clipboard -o 2>/dev/null; print -n x)"
+  text="${text%x}"
+  [[ -z "$text" || "$text" == "$last" ]] && { dbg "skip (empty or our own write)"; continue }
+
+  cleaned="$(print -rn -- "$text" | clipclean 2>/dev/null; print -n "x$?")"
+  rc=${cleaned##*x}; cleaned="${cleaned%x*}"
+  case $rc in
+    3) dbg "no prompt line, left untouched"; continue ;;
+    0) ;;
+    *) log "clipclean exited $rc"; continue ;;
+  esac
+  cleaned="${cleaned%$'\n'}"   # print -r adds one newline the clipboard path doesn't
+  [[ "$cleaned" == "$text" ]] && { dbg "already clean"; continue }
+
+  last="$cleaned"
+  if print -rn -- "$cleaned" | timeout 3 xclip -selection clipboard -i >/dev/null 2>&1; then
+    log "cleaned ${#${(f)cleaned}} line(s)"
+  else
+    log "write to clipboard failed"
+  fi
+done

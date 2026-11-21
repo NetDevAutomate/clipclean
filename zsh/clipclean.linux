@@ -1,0 +1,196 @@
+# clipclean - strip starship prompt decoration from copied terminal output (Debian/Linux)
+#
+# Reads the clipboard (or stdin when piped), then:
+#   - drops starship directory/git/version lines (lines starting with a nerd-font glyph)
+#   - turns "❯ cmd   ✘ 1   27s   12:48" into "$ cmd" (right prompt removed)
+#   - removes ANSI escape codes and trailing whitespace
+#   - dedents the output lines by their common leading indentation
+# Writes the result back to the clipboard and echoes it to the terminal.
+#
+# Usage: clipclean [-n] [-f] [-p PREFIX]
+#   -n          print only, leave the clipboard untouched
+#   -f          force: clean even when no prompt line is present (by default
+#               text without a "❯ cmd" line is passed through untouched, exit 3)
+#   -p PREFIX   command-line prefix (default "$ "; use -p '' for none)
+#   clipclean < file   / cmd | clipclean      read stdin instead of the clipboard
+#   clipclean > file                           write stdout instead of the clipboard
+#
+# Env: CLIPCLEAN_PROMPT_CHARS - prompt glyphs recognised (default "❯❮➜")
+# Clipboard backend: xclip/xsel via $DISPLAY (incl. Xwayland), else wl-paste/wl-copy.
+#   Debian/Ubuntu: sudo apt install xclip   (wl-clipboard alone hangs on GNOME)
+# Automatic mode: see ~/.local/bin/clipclean-watch (systemd user service).
+emulate -L zsh
+setopt extendedglob
+# The glyph classes below need a UTF-8 locale. Callers launched by launchd or
+# systemd (Hammerspoon, clipclean-watch) may have none, so set one locally.
+[[ ${LC_ALL:-${LC_CTYPE:-$LANG}} == *(#i)utf-8* ]] || local LC_ALL=en_US.UTF-8
+
+# Clipboard backend. X11 tools first (they also work on GNOME Wayland through
+# Xwayland: Mutter bridges the Wayland clipboard to the X selections in both
+# directions, and DISPLAY=:0 is set in the session), wl-clipboard only when there
+# is no X display. Reason: GNOME/Mutter offers wl-clipboard 2.2.x no data-control
+# protocol, so wl-paste/wl-copy from a non-focused process block forever. Every
+# call runs under `timeout` so a dead display can never hang the shell.
+_clipclean_read() {
+  if [[ -n "$DISPLAY" ]] && (( ${+commands[xclip]} )); then
+    timeout 3 xclip -selection clipboard -o
+  elif [[ -n "$DISPLAY" ]] && (( ${+commands[xsel]} )); then
+    timeout 3 xsel --clipboard --output
+  elif [[ -n "$WAYLAND_DISPLAY" ]] && (( ${+commands[wl-paste]} )); then
+    timeout 3 wl-paste --no-newline
+  else
+    print -u2 -- "clipclean: no clipboard tool found (apt install xclip or wl-clipboard), or pipe input via stdin"
+    return 1
+  fi
+}
+_clipclean_write() {
+  # xclip -i forks a child that keeps serving the selection; it must not inherit
+  # our stdout or a pipe/ssh session waiting on us never sees EOF.
+  if [[ -n "$DISPLAY" ]] && (( ${+commands[xclip]} )); then
+    timeout 3 xclip -selection clipboard -i >/dev/null 2>&1
+  elif [[ -n "$DISPLAY" ]] && (( ${+commands[xsel]} )); then
+    timeout 3 xsel --clipboard --input
+  elif [[ -n "$WAYLAND_DISPLAY" ]] && (( ${+commands[wl-copy]} )); then
+    timeout 3 wl-copy
+  else
+    print -u2 -- "clipclean: no clipboard tool found; redirect stdout to a file instead"
+    return 1
+  fi
+}
+
+local dry_run=0 force=0
+local prefix='$ '
+local opt
+while getopts 'nfp:h' opt; do
+  case "$opt" in
+    n) dry_run=1 ;;
+    f) force=1 ;;
+    p) prefix="$OPTARG" ;;
+    h|?)
+      print -u2 -- "Usage: clipclean [-n] [-f] [-p PREFIX]"
+      return 2
+      ;;
+  esac
+done
+
+# --- read -----------------------------------------------------------------
+local raw
+if [[ ! -t 0 ]]; then
+  raw="$(cat)"
+elif [[ -n "$SSH_TTY" ]]; then
+  # No access to the remote machine's clipboard from here: take the paste on
+  # stdin instead, and send the result back with OSC 52 (see clipsend).
+  print -u2 -- "clipclean: SSH session - paste the text (Cmd+V), then press Ctrl-D"
+  raw="$(cat)"
+else
+  raw="$(_clipclean_read)" || return 1
+fi
+[[ -n "$raw" ]] || {
+  print -u2 -- "clipclean: clipboard is empty"
+  return 1
+}
+
+local line
+# --- patterns -------------------------------------------------------------
+local prompt_chars="${CLIPCLEAN_PROMPT_CHARS:-❯❮➜}"
+# Nerd-font glyphs live in the Unicode private-use areas.
+local pua=$'[\Ue000-\Uf8ff\U000f0000-\U000ffffd]'
+# Starship right prompt, e.g. " ✘ 1   4s   13:03 " (Powerline ribbon with nerd
+# glyphs between the status, duration and time segments). It starts after the
+# padding gap (2+ spaces, or any spaces then a glyph) and is a run of: glyphs,
+# spaces, "✘ N", "took", durations (4s, 1m, 250ms) and HH:MM[:SS].
+local rp_token="(${pua}|[[:space:]]|✘[[:space:]]#[0-9]##|took|[0-9]##(ms|h|m|s)|[0-9](#c1,2):[0-9][0-9](:[0-9][0-9])#)"
+local rprompt="([[:space:]](#c2,)|[[:space:]]##${pua})${rp_token}#"
+local ansi=$'\e\\[[0-9;?]#[A-Za-z]'
+
+# --- guard ----------------------------------------------------------------
+# Only terminal transcripts get cleaned. Without at least one prompt line the
+# text is passed through untouched (an eza listing or code copied from a browser
+# must not be dedented or lose its glyph lines). Exit 3 lets a caller such as
+# the Hammerspoon clipboard watcher tell "untouched" from "cleaned".
+if (( ! force )); then
+  local -i has_prompt=0
+  for line in "${(@f)raw}"; do
+    line="${line//${~ansi}/}"
+    [[ "$line" == [[:space:]]#[${prompt_chars}]* ]] && { has_prompt=1; break }
+  done
+  if (( ! has_prompt )); then
+    [[ -t 1 ]] || print -rn -- "$raw"
+    print -u2 -- "clipclean: no prompt line found, text left untouched (use -f to force)"
+    return 3
+  fi
+fi
+
+# --- clean ----------------------------------------------------------------
+local -a lines out
+local cmd
+local -i indent min_indent=-1
+lines=("${(@f)raw}")
+
+local -i i
+for (( i = 1; i <= ${#lines}; i++ )); do
+  line="${lines[i]}"
+  line="${line//${~ansi}/}"
+  line="${line%%[[:space:]]#}"
+
+  # starship left prompt line: "  󰕈 …/litellm   main    v3.14". Detected by a
+  # leading glyph/ellipsis, or (when the copy lost the glyphs) by being the line
+  # directly above a prompt line while looking like a directory segment.
+  [[ "$line" == [[:space:]]#(${~pua}|…)* ]] && continue
+
+  # prompt + command line
+  if [[ "$line" == (#b)[[:space:]]#[${prompt_chars}][[:space:]]#(*) ]]; then
+    cmd="${match[1]%%${~rprompt}}"
+    # An empty prompt line (just "❯" plus the right prompt) has no padding gap
+    # before the ribbon, so the whole remainder is right-prompt tokens.
+    [[ "$cmd" == ${~rp_token}# ]] && cmd=""
+    cmd="${cmd%%[[:space:]]#}"
+    [[ -n "$cmd" ]] || continue
+    out+=($'\x01'"$cmd")   # SOH marker: prompt lines are exempt from dedent
+    continue
+  fi
+
+  # (checked after the prompt branch so a prompt line's own glyphs never match)
+  if [[ "${lines[i+1]-}" == [[:space:]]#[${prompt_chars}]* && \
+        "$line" == ([[:space:]]#(…|~)/*|*${~pua}*) ]]; then
+    continue
+  fi
+
+  out+=("$line")
+  if [[ -n "$line" ]]; then
+    indent=${#${line%%[^[:space:]]*}}
+    (( min_indent < 0 || indent < min_indent )) && min_indent=indent
+  fi
+done
+(( min_indent < 0 )) && min_indent=0
+
+local -a result
+for line in "${out[@]}"; do
+  if [[ "$line" == $'\x01'* ]]; then
+    result+=("${prefix}${line#$'\x01'}")
+  elif [[ -n "$line" ]]; then
+    result+=("${line[min_indent+1,-1]}")
+  else
+    result+=("")
+  fi
+done
+
+local cleaned="${(F)result}"
+
+# --- write ----------------------------------------------------------------
+if [[ ! -t 1 ]]; then
+  print -r -- "$cleaned"
+  return 0
+fi
+
+print -r -- "$cleaned"
+if (( ! dry_run )); then
+  if [[ -n "$SSH_TTY" ]]; then
+    (( ${+functions[clipsend]} )) || autoload -Uz clipsend
+    print -rn -- "$cleaned" | clipsend || return 1
+    print -u2 -- "--- cleaned ${#result} line(s) -> local clipboard via OSC 52"
+  else
+    print -rn -- "$cleaned" | _clipclean_write || return 1
+    print -u2 -- "--- cleaned ${#result} line(s) -> clipboard"
+  fi
+fi

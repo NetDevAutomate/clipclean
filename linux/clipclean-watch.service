@@ -1,0 +1,23 @@
+# ~/.config/systemd/user/clipclean-watch.service
+# Automatic clipclean on Linux desktops (see ~/.local/bin/clipclean-watch).
+#   systemctl --user daemon-reload && systemctl --user enable --now clipclean-watch
+#   journalctl --user -u clipclean-watch -f
+[Unit]
+Description=Clean starship prompts out of copied terminal text
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/clipclean-watch
+# DISPLAY/XAUTHORITY/WAYLAND_DISPLAY come from the user manager environment
+# (GNOME imports them at login); the script also re-derives XAUTHORITY itself.
+Environment=LANG=en_US.UTF-8
+Restart=on-failure
+RestartSec=5
+# clipnotify sleeps in XNextEvent; this has nothing to do with the network.
+PrivateNetwork=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target
