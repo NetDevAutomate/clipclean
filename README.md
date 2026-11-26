@@ -22,8 +22,8 @@ sitting at.
 ## Install
 
 ```sh
-git clone <this repo> ~/code/personal/tools/clipclean
-cd ~/code/personal/tools/clipclean
+git clone https://github.com/NetDevAutomate/clipclean.git
+cd clipclean
 ./install.sh            # add --yes to skip the package/build prompts
 ./install.sh --check    # later: verify, change nothing
 ./install.sh --uninstall
@@ -34,12 +34,16 @@ Requires zsh and a `~/.zshrc` that autoloads `~/.config/zsh/functions/*`
 
 | OS | Installs | Needs |
 |---|---|---|
-| macOS | `~/.hammerspoon/clipclean.lua`, `require` line in `init.lua` | Hammerspoon (offered via brew). First start: grant Accessibility for the hotkeys. |
+| macOS | `~/.hammerspoon/clipclean.lua`, `require` line in `init.lua` | Hammerspoon (installed via `brew install --cask hammerspoon` if missing). On its first launch macOS shows the Gatekeeper "Open?" dialog and Hammerspoon loads nothing until you click Open; then grant Accessibility for the hotkeys and run `./install.sh --check`. |
 | Linux | `~/.local/bin/clipclean-watch`, `clipclean-watch.service` (enabled) | `xclip`, `x11-utils`; `clipnotify` is built from source into `~/.local/bin` (Ubuntu does not package it) |
 
 The installer runs the installed function under `env -i` (no `LANG`), the same
 environment launchd and systemd give the watchers, so a locale regression fails
 the install instead of silently disabling the watcher.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
 
 ## Layout
 

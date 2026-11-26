@@ -163,14 +163,33 @@ install_macos_watcher() {
   fi
 }
 
+# hs blocks forever while Hammerspoon has not loaded its config (first launch of a
+# brew-installed app sits behind the Gatekeeper "Open?" dialog). macOS has no
+# `timeout`, so poll a background hs for up to 10 s.
+hs_call() {
+  local out rc=0 i=0
+  out="$(mktemp)"
+  hs -c "$1" >"$out" 2>/dev/null &
+  local pid=$!
+  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do sleep 0.5; i=$((i + 1)); done
+  if kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null; rc=124; else wait "$pid" || rc=$?; fi
+  cat "$out"; rm -f "$out"
+  return "$rc"
+}
+
 check_macos_watcher() {
   [ -f "$hs_dir/clipclean.lua" ] && ok "$hs_dir/clipclean.lua" || fail "$hs_dir/clipclean.lua missing"
   grep -qF "$hs_require" "$hs_dir/init.lua" 2>/dev/null && ok "init.lua requires clipclean" || fail "init.lua lacks: $hs_require"
   pgrep -xq Hammerspoon && ok "Hammerspoon running" || fail "Hammerspoon not running"
   if command -v hs >/dev/null && pgrep -xq Hammerspoon; then
-    local state
-    state="$(hs -c 'print(clipclean and clipclean.watcher and tostring(clipclean.watcher:running()) or "unloaded")' 2>/dev/null | tail -1)"
-    [ "$state" = "true" ] && ok "pasteboard watcher running" || fail "watcher state: $state (hs -c 'hs.reload()', then check the Console)"
+    local raw state rc=0
+    raw="$(hs_call 'print(clipclean and clipclean.watcher and tostring(clipclean.watcher:running()) or "unloaded")')" || rc=$?
+    state="$(printf '%s\n' "$raw" | tail -1)"
+    if [ "$rc" = 124 ] || [ -z "$state" ]; then
+      fail "Hammerspoon is running but has not loaded its config: on a first launch click Open in the macOS dialog on that Mac, then run ./install.sh --check"
+    else
+      [ "$state" = "true" ] && ok "pasteboard watcher running" || fail "watcher state: $state (hs -c 'hs.reload()', then check the Console)"
+    fi
   fi
 }
 
